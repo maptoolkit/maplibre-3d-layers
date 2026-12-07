@@ -261,6 +261,15 @@ placed as one rigid body, like a `GltfLayer` model:
   connected parts (a landmark is one id with tens of thousands of faces, which
   that search is not made for). It is drawn from the tile that holds the centre
   of its bounding box, so the tile build writes a landmark into that tile only.
+- **Pieces across tiles.** A landmark that reaches far beyond that tile may
+  come cut at the tile edges instead, each piece in its own tile with the same
+  `id` and anchor: it then shows as soon as any of its tiles is loaded. Every
+  piece is drawn from its own tile, and all pieces stand on one terrain height
+  for their anchor: a tile does not sample the anchor for itself, it takes the
+  height the other pieces stand on, and a new height (terrain arriving at the
+  anchor) moves all pieces shown in the same frame. A sample from MapLibre's
+  fallback — the anchor off the rendered terrain tiles, because it lies off
+  screen — does not replace one from a rendered tile.
 
 Give landmarks a layer of their own where they need other paint, or another
 place among the style's layers, than the buildings — and leave them out of the
