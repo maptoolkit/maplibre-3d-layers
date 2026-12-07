@@ -2,6 +2,7 @@ import { MercatorCoordinate, LngLat } from 'maplibre-gl';
 import type { CoveringTilesOptions, Map } from 'maplibre-gl';
 import * as THREE from 'three';
 import { createElevationSampler, createMercatorElevationSampler, exaggerationOf, terrainKeyOf, tileBounds } from './ElevationCache';
+import type { ElevationSampler, SampleSource } from './ElevationCache';
 import type { GeoBounds } from './ElevationCache';
 import type { ExtrusionRequest, TileResult, TileSpec, AoResult, SkirtResult, FeatureTable, AoTables, TerrainAnchors } from './mvt3dGeometry';
 import {
@@ -569,6 +570,18 @@ export interface SceneOrigin {
   s: number;
 }
 
+/** The terrain height at a rigid model's anchor (exaggeration 1) and the tiles whose pieces of it stand there. */
+interface RigidHeight {
+  lng: number;
+  lat: number;
+  height: number;
+  /** The zoom of the DEM tile it was sampled from, -1 for MapLibre's fallback (SampleSource). */
+  zoom: number;
+  tiles: Set<TileEntry>;
+  /** The pass (Fill3DManager.rigidPass) that sampled it last. */
+  pass: number;
+}
+
 interface TileEntry {
   state: 'loading' | 'ready' | 'empty';
   /** Tile NW corner in mercator (for placing the mesh relative to the origin). */
@@ -720,6 +733,21 @@ export class Fill3DManager implements TileConsumer {
   private pins = new Set<string>();
   /** Tiles that hold nothing for this layer: not loaded again. */
   private readonly emptyKeys = new Set<string>();
+  /**
+   * The terrain height a rigid model stands on, one per anchor for every tile: the
+   * source splits a landmark that reaches far beyond its tile at the tile edges, and
+   * each piece comes in its own tile with the same anchor. A tile sampling the anchor
+   * for itself would stand its piece on whatever DEM was loaded when it baked — and
+   * only tiles under newly arrived DEM are baked again — so the pieces stepped at the
+   * seams. Here a tile takes the height the other pieces stand on, and a new height
+   * moves all of them in the same step (see terrainMoved, rebakeStep).
+   */
+  private readonly rigidHeights = new globalThis.Map<string, RigidHeight>();
+  /** Tiles whose rigid models' anchor height changed while another piece was baked: baked in the same step. */
+  private readonly rigidFollowers = new Set<TileEntry>();
+  /** Counted up per bake / terrain check: an anchor is sampled once per pass, not once per face of its model. */
+  private rigidPass = 0;
+  private bakingFollowers = false;
   /** Counted up when the terrain / the paint's global state changes: a kept tile is brought up to date when it is shown again. */
   private terrainEpoch = 0;
   private colorEpoch = 0;
@@ -1070,6 +1098,8 @@ export class Fill3DManager implements TileConsumer {
     this.keptBytes = 0;
     this.pins.clear();
     this.rebakeQueue.clear();
+    this.rigidHeights.clear();
+    this.rigidFollowers.clear();
     this.update();
   }
 
@@ -1089,6 +1119,8 @@ export class Fill3DManager implements TileConsumer {
         // arrive without a `data` event.
         this.rebakeQueue.add(kept);
         this.scheduleRebake();
+        // Its pieces of rigid models must not show for that frame beside the other pieces on another height.
+        if (this.rigidStale(kept)) this.bake(kept);
       } else if (kept.terrainEpoch !== this.terrainEpoch) {
         this.bake(kept);
       }
@@ -1156,6 +1188,9 @@ export class Fill3DManager implements TileConsumer {
 
   /** Give a tile up for good: whatever of it is still on its way is called off, its buffers are freed. */
   private freeTile(entry: TileEntry) {
+    for (const [key, rigid] of this.rigidHeights) {
+      if (rigid.tiles.delete(entry) && !rigid.tiles.size) this.rigidHeights.delete(key);
+    }
     if (entry.seq !== undefined) this.hub?.cancel(entry.seq);
     this.hide(entry);
     entry.geometry?.dispose();
@@ -1683,7 +1718,9 @@ export class Fill3DManager implements TileConsumer {
       }
       let centres = entry.centreCache;
       if (!keep || !centres) centres = entry.centreCache = new Float32Array(count).fill(NaN);
-      const elevationAt = createElevationSampler(this.map);
+      const source: SampleSource = { zoom: -1 };
+      const elevationAt = createElevationSampler(this.map, source);
+      this.rigidPass++;
       if (!columnsOnly) {
         const fits = entry.anchors ? anchorFits(entry.anchors, ground) : undefined;
         let low0 = Infinity;
@@ -1700,8 +1737,9 @@ export class Fill3DManager implements TileConsumer {
             features[i * 4] = table.base[i] + fit;
             features[i * 4 + 2] = fits![a + 1];
           } else {
-            // The terrain at the feature's centre (its anchor, for a rigid model).
-            if (centres[i] !== centres[i]) centres[i] = elevationAt(table.lng[i], table.lat[i]);
+            // The terrain at the feature's centre; for a rigid model at its anchor, the one height all its pieces share.
+            if (table.rigid[i]) centres[i] = this.rigidHeightOf(entry, table.lng[i], table.lat[i], elevationAt, source).height;
+            else if (centres[i] !== centres[i]) centres[i] = elevationAt(table.lng[i], table.lat[i]);
             features[i * 4] = features[i * 4 + 2] = centres[i];
           }
           features[i * 4 + 1] = table.rigid[i];
@@ -1731,6 +1769,7 @@ export class Fill3DManager implements TileConsumer {
     if (!columnsOnly) h.features.needsUpdate = true;
     entry.rise = rise;
     this.placeBounds(entry, exaggerationOf(this.map));
+    if (this.rigidFollowers.size && !this.bakingFollowers) this.bakeRigidFollowers();
   }
 
   /**
@@ -1760,6 +1799,7 @@ export class Fill3DManager implements TileConsumer {
   /** The terrain was switched on, off or re-set: every tile of the view is baked anew (see rebakeStep). */
   private rebakeAll() {
     this.pendingDemRegions = [];
+    for (const rigid of this.rigidHeights.values()) rigid.zoom = -Infinity; // another terrain: the next sample counts, whatever its zoom
     for (const entry of this.tiles.values()) {
       if (entry.state === 'ready') this.rebakeQueue.add(entry);
     }
@@ -1795,6 +1835,16 @@ export class Fill3DManager implements TileConsumer {
         if (regions.some((r) => overlaps(r, entry.bounds))) this.rebakeQueue.add(entry);
         else if (!this.rebakeQueue.has(entry)) entry.terrainEpoch = this.terrainEpoch; // the changed terrain is not under this tile
       }
+      // A rigid model's anchor may lie outside the tiles of its pieces, and they may all be hidden:
+      // new terrain there moves them as well — the shown ones now, the hidden ones when shown again.
+      const source: SampleSource = { zoom: -1 };
+      let elevationAt: ElevationSampler | undefined;
+      for (const rigid of this.rigidHeights.values()) {
+        if (!regions.some((r) => r.west <= rigid.lng && rigid.lng <= r.east && r.south <= rigid.lat && rigid.lat <= r.north)) continue;
+        elevationAt ??= createElevationSampler(this.map, source);
+        this.setRigidHeight(rigid, elevationAt(rigid.lng, rigid.lat), source.zoom);
+      }
+      if (this.rigidFollowers.size) this.bakeRigidFollowers();
     }
     if (!this.rebakeQueue.size) return;
 
@@ -1850,10 +1900,12 @@ export class Fill3DManager implements TileConsumer {
     if (!centres || !xz || !table || h.columns !== xz.length / 2) return true;
     const ground = h.ground.image.data as Float32Array;
     const groundAt = createMercatorElevationSampler(this.map);
-    const elevationAt = createElevationSampler(this.map);
+    const source: SampleSource = { zoom: -1 };
+    const elevationAt = createElevationSampler(this.map, source);
     const scale = entry.tileScale ?? 0;
     let moved = false;
     const needed = entry.needed;
+    this.rigidPass++;
     for (let c = 0; c < h.columns; c++) {
       if (needed && c < needed.length && !needed[c]) continue;
       const was = ground[c];
@@ -1863,10 +1915,84 @@ export class Fill3DManager implements TileConsumer {
     for (let i = 0; i < centres.length; i++) {
       const was = centres[i];
       if (was !== was) continue; // not used
-      centres[i] = elevationAt(table.lng[i], table.lat[i]);
+      if (table.rigid[i]) {
+        centres[i] = this.rigidHeightOf(entry, table.lng[i], table.lat[i], elevationAt, source).height;
+      } else {
+        centres[i] = elevationAt(table.lng[i], table.lat[i]);
+      }
       if (centres[i] !== was) moved = true;
     }
     return moved;
+  }
+
+  /**
+   * The shared anchor height of a rigid model (see rigidHeights); `entry` stands on
+   * it from now on. Sampled once per pass (not per face), see setRigidHeight.
+   */
+  private rigidHeightOf(entry: TileEntry, lng: number, lat: number, elevationAt: ElevationSampler, source: SampleSource): RigidHeight {
+    const key = `${lng},${lat}`;
+    let rigid = this.rigidHeights.get(key);
+    if (!rigid) {
+      const height = elevationAt(lng, lat);
+      rigid = { lng, lat, height, zoom: source.zoom, tiles: new Set(), pass: this.rigidPass };
+      this.rigidHeights.set(key, rigid);
+    } else if (rigid.pass !== this.rigidPass) {
+      rigid.pass = this.rigidPass;
+      this.setRigidHeight(rigid, elevationAt(lng, lat), source.zoom, entry);
+    }
+    rigid.tiles.add(entry);
+    return rigid;
+  }
+
+  /**
+   * A new sample of a shared anchor height. A sample from a rendered DEM tile
+   * replaces the height — the model stands on the terrain as the map draws it at
+   * the anchor, like every other feature. MapLibre's fallback (the anchor off the
+   * rendered tiles: the anchor of a piece coming into view may lie off screen) does
+   * not replace one from a rendered tile; it may come from coarser DEM or none.
+   * Then the pieces in tiles other than `except` follow (bakeRigidFollowers;
+   * hidden ones when shown again).
+   */
+  private setRigidHeight(rigid: RigidHeight, height: number, zoom: number, except?: TileEntry) {
+    if (zoom < 0 && rigid.zoom >= 0) return;
+    rigid.zoom = zoom;
+    if (height === rigid.height) return;
+    rigid.height = height;
+    for (const other of rigid.tiles) if (other !== except) this.rigidFollowers.add(other);
+  }
+
+  /** Whether a tile's rigid models stand on another height than the one their anchors share now (a hidden tile missed a change). */
+  private rigidStale(entry: TileEntry): boolean {
+    const { table, centreCache: centres } = entry;
+    if (!table || !centres || !this.map.terrain) return false;
+    for (let i = 0; i < centres.length; i++) {
+      if (!table.rigid[i]) continue;
+      const rigid = this.rigidHeights.get(`${table.lng[i]},${table.lat[i]}`);
+      if (rigid && rigid.height !== centres[i]) return true;
+    }
+    return false;
+  }
+
+  /**
+   * Bake the tiles whose rigid models have just got a new anchor height (setRigidHeight,
+   * while another piece was baked or terrain arrived at the anchor), so every piece
+   * moves in the same frame. A hidden tile is brought up to date when it is shown
+   * again (showTile).
+   */
+  private bakeRigidFollowers() {
+    this.bakingFollowers = true;
+    try {
+      for (const entry of this.rigidFollowers) {
+        this.rigidFollowers.delete(entry);
+        if (entry.state !== 'ready' || entry.mesh?.parent !== this.group) continue;
+        this.rebakeQueue.delete(entry);
+        if (this.terrainMoved(entry)) this.bake(entry, 'sampled');
+        entry.terrainEpoch = this.terrainEpoch;
+      }
+    } finally {
+      this.bakingFollowers = false;
+    }
+    this.map.triggerRepaint();
   }
 
   /** Detach listeners, stop the worker and free all tile geometry. */
@@ -1887,6 +2013,8 @@ export class Fill3DManager implements TileConsumer {
     for (const entry of this.kept.values()) this.freeTile(entry);
     this.kept.clear();
     this.rebakeQueue.clear();
+    this.rigidHeights.clear();
+    this.rigidFollowers.clear();
     this.hub?.detach(this.consumerId);
     this.scene.remove(this.group);
     this.scene.remove(this.skirtGroup);

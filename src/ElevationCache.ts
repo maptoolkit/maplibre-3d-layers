@@ -37,8 +37,8 @@ const MAX_TILE_COORD = EXTENT * (1 - 1e-12);
  * Mirrors MapLibre internals (`Terrain.getElevationForLngLat`); falls back to
  * `queryTerrainElevation` when they are missing.
  */
-export function createElevationSampler(map: Map): ElevationSampler {
-  const sample = createMercatorElevationSampler(map);
+export function createElevationSampler(map: Map, source?: SampleSource): ElevationSampler {
+  const sample = createMercatorElevationSampler(map, source);
   return (lng, lat) =>
     sample(
       (180 + lng) / 360,
@@ -47,11 +47,21 @@ export function createElevationSampler(map: Map): ElevationSampler {
 }
 
 /**
+ * Where the last height of a sampler came from: the zoom of the DEM tile, or -1
+ * when it is MapLibre's fallback (not on a rendered DEM tile, maybe no DEM at all).
+ */
+export interface SampleSource {
+  zoom: number;
+}
+
+/**
  * {@link createElevationSampler} taking MapLibre mercator units (0..1) instead
  * of lng/lat — for per-vertex lookups, where the geometry already is in them.
+ * `source`, if given, is told after each call where the height came from.
  */
-export function createMercatorElevationSampler(map: Map): (mx: number, my: number) => number {
+export function createMercatorElevationSampler(map: Map, source?: SampleSource): (mx: number, my: number) => number {
   const terrain = map.terrain as unknown as TerrainInternals | null | undefined;
+  if (source) source.zoom = -1;
   if (!terrain) return () => 0;
   const toLngLat = (mx: number, my: number) =>
     new LngLat(mx * 360 - 180, (360 / Math.PI) * Math.atan(Math.exp(((180 - my * 360) * Math.PI) / 180)) - 90);
@@ -113,6 +123,7 @@ export function createMercatorElevationSampler(map: Map): (mx: number, my: numbe
           }
           if (sample === false) continue;
           if (sample) {
+            if (source) source.zoom = z;
             return sample(
               Math.min((sx - tx) * EXTENT, MAX_TILE_COORD),
               Math.min((sy - ty) * EXTENT, MAX_TILE_COORD),
@@ -134,6 +145,7 @@ export function createMercatorElevationSampler(map: Map): (mx: number, my: numbe
         if (id.canonical.z > fallbackZoom) fallbackZoom = Math.min(id.canonical.z, terrain.tileManager.maxzoom);
       }
     }
+    if (source) source.zoom = -1;
     return byZoom(toLngLat(mx, my), fallbackZoom);
   };
 }
