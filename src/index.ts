@@ -26,6 +26,6 @@
 export { Fill3DLayer } from './Fill3DLayer';
 export type { Fill3DLayerOptions, PreloadCamera } from './Fill3DLayer';
 export { GltfLayer } from './GltfLayer';
-export type { GltfLayerOptions } from './GltfLayer';
+export type { GltfAvoid, GltfLayerOptions } from './GltfLayer';
 export type { Placement } from './GltfLayer';
 export type { StyleValue, Vec3 } from './expression';

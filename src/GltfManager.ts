@@ -25,6 +25,8 @@ import {
   unitY,
 } from './placement';
 import type { Accept, MercBounds, MercLines, MercPolygons, PlacedPoint, RowSpan } from './placement';
+import { TileObstacles } from './obstacles';
+import type { Area, AvoidRule, TileLayer } from './obstacles';
 
 const D2R = Math.PI / 180;
 
@@ -80,6 +82,8 @@ export interface GltfConfig {
   impostorDistance: Evaluator<number>;
   /** Upper bound on instances per build; denser data is thinned to fit. */
   maxInstances: number;
+  /** What generated instances keep clear of (`avoid`), from the same tiles. */
+  avoid: AvoidRule[];
   /** Override the models' `doubleSided` flag; undefined keeps it. */
   doubleSided?: boolean;
   /** Layer is hidden below this zoom (MapLibre semantics). */
@@ -260,6 +264,13 @@ interface RawFeature {
   polygons?: MercPolygons;
   /** What the placement expressions gave for a point feature (see placedFor). */
   placed?: Placed;
+}
+
+/** A tile as a source of obstacles (see obstacleSteps). */
+interface SourceTile {
+  features: RawFeature[];
+  layers: () => Record<string, TileLayer> | undefined;
+  obstacles: TileObstacles;
 }
 
 /**
@@ -509,7 +520,9 @@ export class GltfManager {
    * A tiled source's features per tile, as read once (see readLoadedTiles):
    * `stamp` is the tile's data, `zoom` the zoom its filter was evaluated at.
    */
-  private tileFeatures = new globalThis.Map<unknown, { stamp: unknown; zoom: number; features: RawFeature[] }>();
+  private tileFeatures = new globalThis.Map<unknown, { stamp: unknown; zoom: number; features: RawFeature[]; source?: SourceTile }>();
+  /** The obstacles of the tiles the instances are generated in (see obstacleSteps). */
+  private obstacles: TileObstacles[] = [];
   /** The filter reads neither the zoom nor global state: a tile's features depend on its data alone. */
   private readonly filterIsStatic: { zoom: boolean; state: boolean };
   private pendingDemRegions: GeoBounds[] = [];
@@ -784,6 +797,7 @@ export class GltfManager {
       this.features = perTile;
     } else {
       this.features = this.readTilesFromMap();
+      if (this.config.avoid.length) this.warnOnce('avoid', 'GltfLayer: the tiles cannot be read one by one, `avoid` has no effect');
     }
   }
 
@@ -833,8 +847,8 @@ export class GltfManager {
   private *readLoadedTiles(): Generator<void, RawFeature[] | undefined, void> {
     if (!this.filterIsStatic.state) return undefined;
     interface LoadedTile {
-      tileID: { canonical: { key: unknown }; overscaledZ: number };
-      latestFeatureIndex?: unknown;
+      tileID: { canonical: { key: unknown; x: number; y: number; z: number }; overscaledZ: number };
+      latestFeatureIndex?: { loadVTLayers?(): Record<string, TileLayer> };
       querySourceFeatures(result: GeoJSONFeature[], params: unknown): void;
     }
     interface TileManager {
@@ -865,6 +879,11 @@ export class GltfManager {
             if (!bbox) continue; // unsupported geometry
             entry.features.push({ geometry: f.geometry, bbox, props: f.properties ?? {}, id: f.id });
           }
+          if (this.config.avoid.length) {
+            const { x, y, z } = tile.tileID.canonical;
+            const index = tile.latestFeatureIndex;
+            entry.source = { features: entry.features, layers: () => index?.loadVTLayers?.(), obstacles: new TileObstacles(x, y, z) };
+          }
           yield;
         }
         next.set(key, entry);
@@ -875,6 +894,35 @@ export class GltfManager {
     } catch {
       return undefined;
     }
+  }
+
+  /**
+   * The obstacles where instances are generated from `visible`: each tile is
+   * indexed once and keeps them, and only if such a feature lies in it or
+   * touches it from a neighbour. A town without woods costs nothing.
+   */
+  private *obstacleSteps(visible: RawFeature[]): Generator<void, void, void> {
+    const area = ({ bbox }: RawFeature): Area => [toMercX(bbox.west), toMercY(bbox.south), toMercX(bbox.east), toMercY(bbox.north)];
+    const generates = (f: RawFeature) => (this.placementFor(f) ?? 'point') !== 'point';
+    let areas: Area[] | undefined;
+    this.obstacles = [];
+    for (const { source } of this.tileFeatures.values()) {
+      if (!source) continue;
+      const { obstacles } = source;
+      if (!obstacles.ready) {
+        areas ??= visible.filter(generates).map(area);
+        if (!areas.some((a) => a[0] <= obstacles.maxX && a[2] >= obstacles.minX && a[1] <= obstacles.maxY && a[3] >= obstacles.minY)) continue;
+        yield* obstacles.index(source.layers() ?? {}, this.config.avoid, source.features.filter(generates).map(area));
+        yield;
+      }
+      this.obstacles.push(obstacles);
+    }
+  }
+
+  /** Whether an obstacle of any loaded tile covers a position (mercator metres). */
+  private taken(x: number, y: number): boolean {
+    for (const o of this.obstacles) if (o.near(x, y) && o.covers(x, y)) return true;
+    return false;
   }
 
   /** GeoJSON sources: the full dataset, filtered here. */
@@ -1072,6 +1120,7 @@ export class GltfManager {
         ? (reach ? near : Math.hypot(x - cam.x, y - cam.y)) / cam.s / (thin * (own ? (point as OwnPoint).spare : survivalSpare(point.id)))
         : 0;
       if (need >= cutoff) return true;
+      if (!own && this.obstacles.length && this.taken(point.x!, point.y!)) return true;
       candidates.push({ f, point, x, y, need, own });
       return candidates.length < budget;
     };
@@ -1160,6 +1209,7 @@ export class GltfManager {
         }
       }
     }.bind(this);
+    yield* this.obstacleSteps(visible);
     yield* collect();
     if (cutoff < 1 && candidates.length <= max) {
       cutoff = 1;
