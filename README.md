@@ -461,6 +461,7 @@ models as billboards — see [Performance and density](#performance-and-density)
 | `filter` | — | MapLibre filter expression; features that fail are dropped |
 | `minzoom` / `maxzoom` | — | hidden below `minzoom` and at/above `maxzoom`; outside the range the layer costs nothing |
 | `maxInstances` | — | instance budget (default `20000`); denser data is thinned out, far away first, see [Performance and density](#performance-and-density) |
+| `avoid` | — | features that generated models keep clear of; default: the roads and buildings of a Maptoolkit basemap source, nothing on other sources, `[]` = nothing, see [Keeping clear of roads and buildings](#keeping-clear-of-roads-and-buildings) |
 | `terrainSourceId` | — | raster-dem source for elevation; defaults to the map's terrain, also one switched on or changed after the layer was added |
 | `doubleSided` | — | `false` draws front faces only, `true` both; default: automatic — front faces only for closed meshes, both for open ones such as leaf cards |
 | `lighting` | — | `{ ambient, directional, environment }`, see [Lighting](#lighting) |
@@ -561,6 +562,53 @@ Each generated model gets its **own stable `id`**, so `['%', ['id'], 9]` and
 friends vary per model rather than per source feature — that is what keeps a tree
 row from becoming a line of identical clones. Point features keep the id they
 have in the source, so `['id']` still addresses the original feature there.
+
+### Keeping clear of roads and buildings
+
+A wood on the map usually runs on under the roads through it. On a **Maptoolkit
+basemap source** (its TileJSON lists the layers `natural`, `road` and `building`)
+models along lines and in polygons therefore keep clear of roads, railways, paths
+and buildings by default, not of tunnels and squares. `avoid: []` switches that
+off, and so does placing the models along `road` or in `building` itself.
+
+For other sources, or other obstacles, `avoid` names them as vector-tile layers of
+the **same source**:
+
+```js
+new GltfLayer({
+  // …
+  source: 'mtk',
+  'source-layer': 'natural',
+  avoid: [
+    {
+      'source-layer': 'road',
+      filter: ['all', ['==', ['geometry-type'], 'LineString'], ['!=', ['get', 'crossing'], 'tunnel']],
+      width: ['match', ['get', 'type'], 'motorway', 12, 'primary', 10, 'minor', 6, 'path', 2, 4],   // metres
+    },
+    { 'source-layer': 'building' },
+  ],
+});
+```
+
+| key | description |
+|---|---|
+| `source-layer` | vector-tile layer of the layer's own source (required) |
+| `filter` | which of its features count (default: all lines and polygons) |
+| `width` | width of line features in metres, constant or an expression (default `0`) |
+| `margin` | metres kept clear beyond that width, or beyond a polygon's outline (default `0.5`, about the stem of a tree) |
+
+- A model whose **anchor** lies on such a feature is left out; all others stay
+  exactly where they are. A crown may still reach over a road.
+- Models on point features are never left out: they stand where the data says.
+- `width` is in metres on the ground, not the width the style draws, so the same
+  models show at every zoom. Far away the tiles are more generalised, or lack
+  small paths; there a model can go when you come closer.
+- Vector sources only. Like the layer's own data, each `source-layer` needs a
+  style layer that uses it, or MapLibre may not keep it in the tiles it cuts
+  beyond the source's maxzoom.
+- The expressions see the zoom of the tile and no global state.
+- Each tile is indexed once, in steps spread over frames, and only where models
+  are generated in or next to it.
 
 ### Performance and density
 

@@ -5,8 +5,10 @@ import { GltfManager } from './GltfManager';
 import type { ImpostorLight } from './GltfManager';
 import { compileColor, compileNumber, compileString, compileVec3 } from './expression';
 import type { StyleValue, Vec3 } from './expression';
+import type { AvoidRule } from './obstacles';
 import { whenIdle } from './idle';
 import { acquireRenderer, releaseRenderer, sharedEnvironment } from './sharedRenderer';
+import { featureFilter } from '@maplibre/maplibre-gl-style-spec';
 import type { ExpressionSpecification, FilterSpecification } from '@maplibre/maplibre-gl-style-spec';
 
 /** How a feature turns into models. `'auto'` picks by geometry type. */
@@ -14,6 +16,8 @@ export type Placement = 'auto' | 'point' | 'line' | 'fill';
 
 /** Point features evaluate `['geometry-type']` as Point. */
 const POINT = 1 as const;
+/** … and the lines of `avoid` as LineString. */
+const LINE = 2 as const;
 
 const DEFAULT_LIGHTING = { ambient: 1.5, directional: 2.5, environment: 0.7 };
 
@@ -47,6 +51,51 @@ const DEFAULT_IMPOSTOR_DISTANCE: ExpressionSpecification = [
 
 const PLACEMENTS: readonly Placement[] = ['auto', 'point', 'line', 'fill'];
 
+/** Metres kept clear around an obstacle when `margin` is not given: about the stem of a tree. */
+const DEFAULT_MARGIN = 0.5;
+
+/**
+ * Features that generated instances keep clear of. Their expressions see the
+ * zoom of the tile and no global state.
+ */
+export interface GltfAvoid {
+  /** Vector-tile layer of the layer's own source. */
+  'source-layer': string;
+  /** Which of its features count; all lines and polygons by default. */
+  filter?: FilterSpecification;
+  /** Width of line features in metres (default `0`). */
+  width?: StyleValue<number>;
+  /** Metres kept clear beyond the width of a line or the outline of a polygon (default `0.5`). */
+  margin?: number;
+}
+
+/** Widths in metres by the `type` of the basemap's `road` layer. */
+const ROAD_WIDTHS = {
+  motorway: 12, trunk: 11, primary: 10, secondary: 9, tertiary: 8, minor: 6, raceway: 6, service: 4, track: 3,
+  aeroway: 20, railway: 5, path: 2, steps: 2, via_ferrata: 1,
+};
+/** … and of a link road (`ramp`) of any type. */
+const RAMP_WIDTH = 7;
+
+/** `avoid` on a Maptoolkit basemap source. Lines only: trees do stand on squares, which are polygons in `road`. */
+const DEFAULT_AVOID: GltfAvoid[] = [
+  {
+    'source-layer': 'road',
+    filter: [
+      'all',
+      ['==', ['geometry-type'], 'LineString'],
+      ['!=', ['get', 'crossing'], 'tunnel'],
+      ['!', ['has', 'indoor']],
+      ['in', ['get', 'type'], ['literal', Object.keys(ROAD_WIDTHS)]],
+    ],
+    width: [
+      'case', ['==', ['get', 'ramp'], 1], RAMP_WIDTH,
+      ['match', ['get', 'type'], ...Object.entries(ROAD_WIDTHS).flat(), 0],
+    ] as unknown as ExpressionSpecification,
+  },
+  { 'source-layer': 'building' },
+];
+
 export interface GltfLayerOptions {
   /** Layer id (required). */
   id: string;
@@ -70,6 +119,14 @@ export interface GltfLayerOptions {
    * thinned — far away first while `model-thinning-distance` is on.
    */
   maxInstances?: number;
+  /**
+   * What instances generated on lines and in polygons keep clear of, e.g. the
+   * roads through a wood: an instance whose anchor lies on such a feature is
+   * left out, all others stay where they are. Vector sources only; does not
+   * apply to point placement. Default: on a Maptoolkit basemap source its roads,
+   * railways, paths and buildings, on any other source nothing. `[]` = nothing.
+   */
+  avoid?: GltfAvoid[];
   /**
    * Override the models' `doubleSided` flag: `false` draws front faces only,
    * `true` both. By default a double-sided mesh that is closed (every edge
@@ -271,6 +328,8 @@ export class GltfLayer implements CustomLayerInterface {
           layout['model-impostor-distance'] ?? DEFAULT_IMPOSTOR_DISTANCE, 'model-impostor-distance', Infinity, POINT,
         ),
         maxInstances: this.options.maxInstances ?? DEFAULT_MAX_INSTANCES,
+        avoid: this.options.avoid?.map(compileAvoid),
+        defaultAvoid: DEFAULT_AVOID.map(compileAvoid),
         doubleSided: this.options.doubleSided,
         rotation: compileVec3(paint['model-rotation'], 'model-rotation', [0, 0, 0], POINT),
         scale: compileVec3(paint['model-scale'], 'model-scale', [1, 1, 1], POINT),
@@ -430,4 +489,14 @@ export class GltfLayer implements CustomLayerInterface {
     if (this.gl) releaseRenderer(this.gl); // with the last layer the shared environment goes too
     this.gl = undefined;
   }
+}
+
+function compileAvoid(rule: GltfAvoid): AvoidRule {
+  const { filter } = featureFilter(rule.filter, 'filter');
+  return {
+    sourceLayer: rule['source-layer'],
+    filter: (zoom, feature) => filter({ zoom }, feature as unknown as Parameters<typeof filter>[1]),
+    width: compileNumber(rule.width, 'avoid.width', 0, LINE),
+    margin: rule.margin ?? DEFAULT_MARGIN,
+  };
 }
