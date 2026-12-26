@@ -69,6 +69,33 @@ export interface GltfAvoid {
   margin?: number;
 }
 
+/** Widths in metres by the `type` of the basemap's `road` layer. */
+const ROAD_WIDTHS = {
+  motorway: 12, trunk: 11, primary: 10, secondary: 9, tertiary: 8, minor: 6, raceway: 6, service: 4, track: 3,
+  aeroway: 20, railway: 5, path: 2, steps: 2, via_ferrata: 1,
+};
+/** … and of a link road (`ramp`) of any type. */
+const RAMP_WIDTH = 7;
+
+/** `avoid` on a Maptoolkit basemap source. Lines only: trees do stand on squares, which are polygons in `road`. */
+const DEFAULT_AVOID: GltfAvoid[] = [
+  {
+    'source-layer': 'road',
+    filter: [
+      'all',
+      ['==', ['geometry-type'], 'LineString'],
+      ['!=', ['get', 'crossing'], 'tunnel'],
+      ['!', ['has', 'indoor']],
+      ['in', ['get', 'type'], ['literal', Object.keys(ROAD_WIDTHS)]],
+    ],
+    width: [
+      'case', ['==', ['get', 'ramp'], 1], RAMP_WIDTH,
+      ['match', ['get', 'type'], ...Object.entries(ROAD_WIDTHS).flat(), 0],
+    ] as unknown as ExpressionSpecification,
+  },
+  { 'source-layer': 'building' },
+];
+
 export interface GltfLayerOptions {
   /** Layer id (required). */
   id: string;
@@ -96,7 +123,8 @@ export interface GltfLayerOptions {
    * What instances generated on lines and in polygons keep clear of, e.g. the
    * roads through a wood: an instance whose anchor lies on such a feature is
    * left out, all others stay where they are. Vector sources only; does not
-   * apply to point placement.
+   * apply to point placement. Default: on a Maptoolkit basemap source its roads,
+   * railways, paths and buildings, on any other source nothing. `[]` = nothing.
    */
   avoid?: GltfAvoid[];
   /**
@@ -300,7 +328,8 @@ export class GltfLayer implements CustomLayerInterface {
           layout['model-impostor-distance'] ?? DEFAULT_IMPOSTOR_DISTANCE, 'model-impostor-distance', Infinity, POINT,
         ),
         maxInstances: this.options.maxInstances ?? DEFAULT_MAX_INSTANCES,
-        avoid: (this.options.avoid ?? []).map(compileAvoid),
+        avoid: this.options.avoid?.map(compileAvoid),
+        defaultAvoid: DEFAULT_AVOID.map(compileAvoid),
         doubleSided: this.options.doubleSided,
         rotation: compileVec3(paint['model-rotation'], 'model-rotation', [0, 0, 0], POINT),
         scale: compileVec3(paint['model-scale'], 'model-scale', [1, 1, 1], POINT),

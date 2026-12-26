@@ -461,7 +461,7 @@ models as billboards — see [Performance and density](#performance-and-density)
 | `filter` | — | MapLibre filter expression; features that fail are dropped |
 | `minzoom` / `maxzoom` | — | hidden below `minzoom` and at/above `maxzoom`; outside the range the layer costs nothing |
 | `maxInstances` | — | instance budget (default `20000`); denser data is thinned out, far away first, see [Performance and density](#performance-and-density) |
-| `avoid` | — | features that generated models keep clear of, e.g. roads and buildings, see [Keeping clear of roads and buildings](#keeping-clear-of-roads-and-buildings) |
+| `avoid` | — | features that generated models keep clear of; default: the roads and buildings of a Maptoolkit basemap source, nothing on other sources, `[]` = nothing, see [Keeping clear of roads and buildings](#keeping-clear-of-roads-and-buildings) |
 | `terrainSourceId` | — | raster-dem source for elevation; defaults to the map's terrain, also one switched on or changed after the layer was added |
 | `doubleSided` | — | `false` draws front faces only, `true` both; default: automatic — front faces only for closed meshes, both for open ones such as leaf cards |
 | `lighting` | — | `{ ambient, directional, environment }`, see [Lighting](#lighting) |
@@ -565,9 +565,14 @@ have in the source, so `['id']` still addresses the original feature there.
 
 ### Keeping clear of roads and buildings
 
-A wood on the map usually runs on under the roads through it. `avoid` names what
-models along lines and in polygons keep clear of, as vector-tile layers of the
-**same source**:
+A wood on the map usually runs on under the roads through it. On a **Maptoolkit
+basemap source** (its TileJSON lists the layers `natural`, `road` and `building`)
+models along lines and in polygons therefore keep clear of roads, railways, paths
+and buildings by default, not of tunnels and squares. `avoid: []` switches that
+off, and so does placing the models along `road` or in `building` itself.
+
+For other sources, or other obstacles, `avoid` names them as vector-tile layers of
+the **same source**:
 
 ```js
 new GltfLayer({

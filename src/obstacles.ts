@@ -78,9 +78,9 @@ export class TileObstacles {
   private readonly segments: number[] = [];
   private readonly shapes: Shape[] = [];
   /** Per grid cell what may cover it: a segment as its number, a shape as -1 - its number. */
-  private readonly cells = new Array<number[] | undefined>(CELLS * CELLS);
+  private cells: (number[] | undefined)[] = [];
   /** Cells a polygon covers entirely. */
-  private readonly full = new Uint8Array(CELLS * CELLS);
+  private full = new Uint8Array(0);
   /** How far an obstacle of this tile reaches at most, in mercator metres. */
   private reach = 0;
 
@@ -111,6 +111,8 @@ export class TileObstacles {
    */
   *index(layers: Record<string, TileLayer>, rules: AvoidRule[], areas: Area[]): Generator<void, void, void> {
     const perMetre = mercatorScale(fromMercY((this.minY + this.maxY) / 2)) / (this.maxX - this.minX);
+    this.cells = new Array(CELLS * CELLS);
+    this.full = new Uint8Array(CELLS * CELLS);
     let count = 0;
     for (const rule of rules) {
       const layer = layers[rule.sourceLayer];

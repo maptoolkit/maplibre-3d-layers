@@ -82,8 +82,10 @@ export interface GltfConfig {
   impostorDistance: Evaluator<number>;
   /** Upper bound on instances per build; denser data is thinned to fit. */
   maxInstances: number;
-  /** What generated instances keep clear of (`avoid`), from the same tiles. */
-  avoid: AvoidRule[];
+  /** What generated instances keep clear of (`avoid`), from the same tiles; undefined: see avoidRules. */
+  avoid?: AvoidRule[];
+  /** What that is on a Maptoolkit source unless `avoid` says otherwise. */
+  defaultAvoid: AvoidRule[];
   /** Override the models' `doubleSided` flag; undefined keeps it. */
   doubleSided?: boolean;
   /** Layer is hidden below this zoom (MapLibre semantics). */
@@ -797,7 +799,7 @@ export class GltfManager {
       this.features = perTile;
     } else {
       this.features = this.readTilesFromMap();
-      if (this.config.avoid.length) this.warnOnce('avoid', 'GltfLayer: the tiles cannot be read one by one, `avoid` has no effect');
+      if (this.config.avoid?.length) this.warnOnce('avoid', 'GltfLayer: the tiles cannot be read one by one, `avoid` has no effect');
     }
   }
 
@@ -862,6 +864,7 @@ export class GltfManager {
       const params = { sourceLayer: this.config.sourceLayer, filter: this.config.filter, validate: false, globalState: globalStateOf(this.map) };
       const next: GltfManager['tileFeatures'] = new globalThis.Map();
       const out: RawFeature[] = [];
+      const avoids = this.avoidRules().length > 0;
       for (const id of manager.getRenderableIds()) {
         const tile = manager.getTileByID(id);
         if (!tile) continue; // gone since the list was made (the read goes over several frames)
@@ -879,7 +882,7 @@ export class GltfManager {
             if (!bbox) continue; // unsupported geometry
             entry.features.push({ geometry: f.geometry, bbox, props: f.properties ?? {}, id: f.id });
           }
-          if (this.config.avoid.length) {
+          if (avoids) {
             const { x, y, z } = tile.tileID.canonical;
             const index = tile.latestFeatureIndex;
             entry.source = { features: entry.features, layers: () => index?.loadVTLayers?.(), obstacles: new TileObstacles(x, y, z) };
@@ -894,6 +897,19 @@ export class GltfManager {
     } catch {
       return undefined;
     }
+  }
+
+  /**
+   * `avoid`, or by default the roads and buildings of a Maptoolkit basemap,
+   * known by the layers its TileJSON lists: other tiles have a `road` layer too,
+   * with other types. Models along the roads themselves (lamps) stay there.
+   */
+  private avoidRules(): AvoidRule[] {
+    const { avoid, defaultAvoid, sourceId, sourceLayer } = this.config;
+    if (avoid) return avoid;
+    const layers = (this.map.getSource(sourceId) as { vectorLayerIds?: string[] } | undefined)?.vectorLayerIds;
+    const isMaptoolkit = ['natural', 'road', 'building'].every((l) => layers?.includes(l));
+    return isMaptoolkit && !defaultAvoid.some((r) => r.sourceLayer === sourceLayer) ? defaultAvoid : [];
   }
 
   /**
@@ -912,7 +928,7 @@ export class GltfManager {
       if (!obstacles.ready) {
         areas ??= visible.filter(generates).map(area);
         if (!areas.some((a) => a[0] <= obstacles.maxX && a[2] >= obstacles.minX && a[1] <= obstacles.maxY && a[3] >= obstacles.minY)) continue;
-        yield* obstacles.index(source.layers() ?? {}, this.config.avoid, source.features.filter(generates).map(area));
+        yield* obstacles.index(source.layers() ?? {}, this.avoidRules(), source.features.filter(generates).map(area));
         yield;
       }
       this.obstacles.push(obstacles);
