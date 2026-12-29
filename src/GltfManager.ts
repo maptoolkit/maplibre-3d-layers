@@ -1865,6 +1865,7 @@ export class GltfManager {
     this.impostorMaterials.add(material);
     this.applyFading(material, this.instanceFading || this.uniformFading);
     material.side = THREE.DoubleSide; // the quad turns; never cull it
+    material.forceSinglePass = true; // one quad has nothing behind it: no second draw for its back while fading
     material.customProgramCacheKey = () => `mtk-impostor-${this.opacityKey}`;
 
     return {

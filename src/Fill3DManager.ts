@@ -21,6 +21,8 @@ import type { FilterSpecification } from '@maplibre/maplibre-gl-style-spec';
 import { TileHub } from './TileHub';
 import type { PoolWorker, TileConsumer } from './TileHub';
 import { dataZooms } from './dataZooms';
+import { visibleRanges } from './cells';
+import type { Cells } from './cells';
 import type { PreloadCamera } from './Fill3DLayer';
 
 /** What preload sets on a copy of MapLibre's transform (internal API). */
@@ -631,6 +633,11 @@ interface TileEntry {
   needed?: Uint8Array;
   sphere?: Float32Array;
   skirtSphere?: Float32Array;
+  /** Where the triangles of the geometry and the skirt are, to draw only those in view (see cull). */
+  cells?: Cells;
+  skirtCells?: Cells;
+  /** How far the vertices of the geometry and of the skirt go up from their own heights: lowest, highest, each (see placeBounds). */
+  lift?: [number, number, number, number];
   rigidGround?: Float32Array;
   centreCache?: Float32Array;
   /** The features' vertex spans, and — only if the paint has to be evaluated again on a global-state change — their properties. */
@@ -704,6 +711,7 @@ export class Fill3DManager implements TileConsumer {
   /** Ground skirts; drawn in the colour pass only, after the buildings' depth. */
   private readonly skirtGroup: THREE.Group;
   private readonly skirtMaterial: THREE.ShaderMaterial;
+  private readonly tileClip = new THREE.Matrix4();
   /** The layer's `terrainSourceId`; without one the map's terrain is followed (see onTerrain). */
   private readonly terrainSourceOption?: string;
   private terrainSourceId: string;
@@ -1319,6 +1327,8 @@ export class Fill3DManager implements TileConsumer {
     entry.vertices = result.position.length / 3;
     entry.sphere = prepared.sphere;
     entry.skirtSphere = prepared.skirtSphere;
+    entry.cells = prepared.cells;
+    entry.skirtCells = prepared.skirtCells;
     entry.rigidGround = prepared.rigidGround;
     entry.needed = prepared.needed;
 
@@ -1393,6 +1403,7 @@ export class Fill3DManager implements TileConsumer {
     if (result.skirt) {
       this.addSkirt(entry, result.skirt);
       entry.skirtSphere = result.skirtSphere;
+      entry.skirtCells = result.skirtCells;
     }
     entry.aoSince = performance.now();
     entry.aoFade = 0;
@@ -1551,6 +1562,21 @@ export class Fill3DManager implements TileConsumer {
     this.skirtMaterial.uniforms.u_exaggeration.value = e;
     for (const entry of this.tiles.values()) {
       if (entry.rise && entry.rise.at !== e) this.placeBounds(entry, e);
+    }
+  }
+
+  /**
+   * Have the tiles draw only what `projection` (scene to clip space) shows of
+   * them (call each frame, before drawing): a tile reaches far beyond the
+   * screen once the map is zoomed in, and every pass would draw all of it.
+   */
+  cull(projection: THREE.Matrix4) {
+    for (const { mesh, skirtMesh, cells, skirtCells, lift } of this.tiles.values()) {
+      if (!mesh || !cells || !lift) continue;
+      mesh.updateWorldMatrix(true, false); // the scene is turned: its up is not the map's
+      this.tileClip.multiplyMatrices(projection, mesh.matrixWorld);
+      drawOnly(mesh, visibleRanges(cells, this.tileClip, lift[0], lift[1]));
+      if (skirtMesh && skirtCells) drawOnly(skirtMesh, visibleRanges(skirtCells, this.tileClip, lift[2], lift[3]));
     }
   }
 
@@ -1786,6 +1812,7 @@ export class Fill3DManager implements TileConsumer {
     const groundLow = e * r.groundLow;
     const groundHigh = e * r.groundHigh;
     geometry.boundingSphere = lifted(sphere, Math.min(low, groundLow), high, geometry.boundingSphere);
+    entry.lift = [Math.min(low, groundLow), high, groundLow + SKIRT_LIFT_M, groundHigh + SKIRT_LIFT_M];
     if (entry.skirtGeometry && entry.skirtSphere) {
       entry.skirtGeometry.boundingSphere = lifted(
         entry.skirtSphere,
@@ -2141,6 +2168,22 @@ function lifted(s: Float32Array, low: number, high: number, into?: THREE.Sphere 
 const NO_PROPERTIES: Record<string, unknown>[] = new Proxy([], { get: () => EMPTY_PROPERTIES }) as never;
 const EMPTY_PROPERTIES: Record<string, unknown> = {};
 
+/** Has a mesh draw these stretches of its index buffer (start, count …) and nothing else. */
+function drawOnly(mesh: THREE.Mesh, ranges: number[]) {
+  const { geometry } = mesh;
+  const material = Array.isArray(mesh.material) ? mesh.material[0] : mesh.material;
+  geometry.clearGroups();
+  if (ranges.length <= 2) {
+    mesh.material = material;
+    geometry.setDrawRange(ranges[0] ?? 0, ranges[1] ?? 0);
+    return;
+  }
+  // three.js draws one group after the other, for a mesh with a list of materials.
+  if (!Array.isArray(mesh.material)) mesh.material = [material];
+  geometry.setDrawRange(0, Infinity);
+  for (let i = 0; i < ranges.length; i += 2) geometry.addGroup(ranges[i], ranges[i + 1], 0);
+}
+
 /** What a ready tile holds in memory: its vertex and index buffers, the skirt's, the AO tables, and what baking reads. */
 function bytesOf(entry: TileEntry): number {
   let bytes = 0;
@@ -2151,7 +2194,7 @@ function bytesOf(entry: TileEntry): number {
   }
   if (entry.ao) for (const t of Object.values(entry.ao)) bytes += BYTES.get(t) ?? 0;
   if (entry.heights) for (const t of [entry.heights.ground, entry.heights.features]) bytes += (t.image.data as ArrayBufferView).byteLength;
-  for (const a of [entry.columnXZ, entry.needed, entry.centreCache, entry.rigidGround]) bytes += a?.byteLength ?? 0;
+  for (const a of [entry.columnXZ, entry.needed, entry.centreCache, entry.rigidGround, entry.cells?.boxes, entry.skirtCells?.boxes]) bytes += a?.byteLength ?? 0;
   return bytes;
 }
 

@@ -4,6 +4,8 @@ import { featureFilter } from '@maplibre/maplibre-gl-style-spec';
 import type { FilterSpecification, Feature, GlobalProperties } from '@maplibre/maplibre-gl-style-spec';
 import { VectorTile } from './vectorTile3d';
 import type { Geometry3D, VectorTileFeature } from './vectorTile3d';
+import { sortIntoCells } from './cells';
+import type { Cells } from './cells';
 import { compileColor, compileNumber } from './expression';
 import type { Evaluator, Rgba, StyleValue } from './expression';
 
@@ -118,6 +120,9 @@ export interface Prepared {
   /** The bounding sphere of the geometry as emitted (x, y, z, radius), and of the skirt. */
   sphere: Float32Array;
   skirtSphere?: Float32Array;
+  /** Where the triangles of the geometry and of the skirt are (their index is sorted by it). */
+  cells: Cells;
+  skirtCells?: Cells;
   /**
    * Per ground column: the lowest point of a rigid model in it (metres below
    * its base, 0 elsewhere) — the ground a map without terrain shows under such
@@ -237,6 +242,8 @@ export interface AoResult {
   phase: 'ao';
   /** The skirt's bounding sphere, as emitted (on the ground at height 0). */
   skirtSphere?: Float32Array;
+  /** Where the skirt's triangles are, see {@link Prepared.cells}. */
+  skirtCells?: Cells;
   aoFace: Uint16Array;
   aoUV: Int16Array;
   aoTables?: AoTables;
@@ -1051,7 +1058,7 @@ export function boundingSphere(position: Float32Array): Float32Array {
 /**
  * Do on the worker what the main thread did per vertex when a tile arrived
  * (see {@link TilePrep}); changes `result` in place: its `features` are emptied
- * (the spans go as columns).
+ * (the spans go as columns), its triangles are sorted by where they are.
  */
 export function prepare(result: Omit<TileResult, 'key'>, prep: TilePrep): Prepared {
   const vertexCount = result.position.length / 3;
@@ -1073,9 +1080,12 @@ export function prepare(result: Omit<TileResult, 'key'>, prep: TilePrep): Prepar
     }
   }
   if (result.anchors) for (let i = 0; i < result.anchors.column.length; i++) needed[result.anchors.column[i]] = 1;
-  const prepared: Prepared = { color: colors.color, translucent: colors.translucent, table, feature, needed, sphere: boundingSphere(result.position) };
+  const prepared: Prepared = { color: colors.color, translucent: colors.translucent, table, feature, needed, sphere: boundingSphere(result.position), cells: sortIntoCells(result.position, result.index) };
   if (prep.properties) prepared.properties = properties;
-  if (result.skirt) prepared.skirtSphere = boundingSphere(result.skirt.position);
+  if (result.skirt) {
+    prepared.skirtSphere = boundingSphere(result.skirt.position);
+    prepared.skirtCells = sortIntoCells(result.skirt.position, result.skirt.index);
+  }
   const rigidGround = flatGroundOfRigid(table, result.column, result.position, result.columnXZ.length / 2);
   if (rigidGround) prepared.rigidGround = rigidGround;
   result.features = [];

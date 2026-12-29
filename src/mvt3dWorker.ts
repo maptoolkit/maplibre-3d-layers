@@ -1,4 +1,5 @@
 import { boundingSphere, emitAo, emitTile, parseTile, prepare, readTile } from './mvt3dGeometry';
+import { sortIntoCells } from './cells';
 import type { AoResult, ParsedTile, TileRequest, TileResult } from './mvt3dGeometry';
 
 const ctx = self as unknown as DedicatedWorkerGlobalScope;
@@ -43,7 +44,12 @@ function aoStep() {
   const transfer: ArrayBuffer[] = [r.aoFace.buffer as ArrayBuffer, r.aoUV.buffer as ArrayBuffer, r.columnXZ.buffer as ArrayBuffer];
   if (r.skirt) {
     result.skirtSphere = boundingSphere(r.skirt.position);
-    transfer.push(result.skirtSphere.buffer as ArrayBuffer);
+    result.skirtCells = sortIntoCells(r.skirt.position, r.skirt.index);
+    transfer.push(
+      result.skirtSphere.buffer as ArrayBuffer,
+      result.skirtCells.boxes.buffer as ArrayBuffer,
+      result.skirtCells.start.buffer as ArrayBuffer,
+    );
   }
   if (r.aoTables) {
     const t = r.aoTables;
@@ -94,6 +100,8 @@ ctx.onmessage = (e: MessageEvent<TileRequest | { cancel: string; consumer: numbe
         p.feature.buffer as ArrayBuffer,
         p.needed.buffer as ArrayBuffer,
         p.sphere.buffer as ArrayBuffer,
+        p.cells.boxes.buffer as ArrayBuffer,
+        p.cells.start.buffer as ArrayBuffer,
         t.start.buffer as ArrayBuffer,
         t.count.buffer as ArrayBuffer,
         t.lng.buffer as ArrayBuffer,
@@ -103,6 +111,7 @@ ctx.onmessage = (e: MessageEvent<TileRequest | { cancel: string; consumer: numbe
         t.rigid.buffer as ArrayBuffer,
       );
       if (p.skirtSphere) transfer.push(p.skirtSphere.buffer as ArrayBuffer);
+      if (p.skirtCells) transfer.push(p.skirtCells.boxes.buffer as ArrayBuffer, p.skirtCells.start.buffer as ArrayBuffer);
       if (p.rigidGround) transfer.push(p.rigidGround.buffer as ArrayBuffer);
     }
     if (result.anchors) {
