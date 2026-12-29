@@ -244,6 +244,7 @@ export class Fill3DLayer implements CustomLayerInterface {
     this.manager!.syncAo();
     this.manager!.syncExaggeration(); // the terrain's, this frame: before culling and drawing
     this.camera.projectionMatrix.multiplyMatrices(this.mainMat, this.originMat);
+    this.manager!.cull(this.camera.projectionMatrix); // what this frame shows of each tile
     this.renderer.resetState();
     // A transparent layer: depth pre-pass, then the colour pass — only the
     // frontmost surface blends, so semi-transparent buildings don't show their

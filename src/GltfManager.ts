@@ -220,6 +220,56 @@ const IMPOSTOR_MAP_FRAGMENT = /* glsl */ `
 #endif
 `;
 
+/**
+ * The light of three's MeshStandardMaterial for what is fully matte (roughness
+ * 1, metalness 0) under this layer's own lights, written out: the same picture
+ * for a third of the texture reads. At that roughness the reflection is read
+ * from the environment in the direction of the normal, just like the diffuse
+ * light, so one read serves both. Of the sun only the light scattered several
+ * times within the surface is left out (below 1/1000 of it). Trees are many
+ * small triangles, where this shader is most of what they cost.
+ */
+const MATTE_LIGHT_FRAGMENT = /* glsl */ `
+#if NUM_HEMI_LIGHTS == 1 && NUM_DIR_LIGHTS == 1 && NUM_POINT_LIGHTS == 0 && NUM_SPOT_LIGHTS == 0 && defined( ENVMAP_TYPE_CUBE_UV ) && ! defined( USE_SHADOWMAP )
+{
+  vec3 mtkView = isOrthographic ? vec3( 0.0, 0.0, 1.0 ) : normalize( vViewPosition );
+  vec3 mtkSun = directionalLights[ 0 ].direction;
+  float mtkNV = saturate( dot( normal, mtkView ) );
+  float mtkNL = saturate( dot( normal, mtkSun ) );
+  vec3 mtkDiffuse = RECIPROCAL_PI * diffuseColor.rgb;
+  // GGX at roughness 1: the distribution is constant, the visibility needs no root.
+  float mtkGloss = F_Schlick( vec3( 0.04 ), 1.0, saturate( dot( mtkView, normalize( mtkSun + mtkView ) ) ) ).r
+    * RECIPROCAL_PI * 0.5 / max( mtkNL + mtkNV, EPSILON );
+  reflectedLight.directDiffuse = mtkNL * directionalLights[ 0 ].color * ( mtkDiffuse + mtkGloss );
+  reflectedLight.indirectDiffuse = mtkDiffuse
+    * ( getAmbientLightIrradiance( ambientLightColor ) + getHemisphereLightIrradiance( hemisphereLights[ 0 ], normal ) );
+  // The share of the environment that is reflected (single and multiple scattering), the rest goes into the diffuse light.
+  vec2 mtkFab = texture2D( dfgLUT, vec2( 1.0, mtkNV ) ).rg;
+  float mtkLost = 1.0 - mtkFab.x - mtkFab.y;
+  float mtkShare = ( 0.04 * mtkFab.x + mtkFab.y ) * ( 1.0 + 0.0857143 * mtkLost / ( 1.0 - mtkLost * 0.0857143 ) );
+  reflectedLight.indirectDiffuse += mix( diffuseColor.rgb, vec3( 1.0 ), mtkShare ) * RECIPROCAL_PI * getIBLIrradiance( normal );
+}
+#else
+#include <lights_physical_fragment>
+#include <lights_fragment_begin>
+#include <lights_fragment_maps>
+#include <lights_fragment_end>
+#endif
+`;
+const THREE_LIGHT_FRAGMENT = /#include <lights_physical_fragment>\s*#include <lights_fragment_begin>\s*#include <lights_fragment_maps>\s*#include <lights_fragment_end>/;
+
+/** Older versions of three have no table of the reflected share (and light a little differently): they keep their own. */
+const HAS_DFG_TABLE = THREE.ShaderChunk.lights_physical_pars_fragment.includes('sampler2D dfgLUT');
+
+/** Whether MATTE_LIGHT_FRAGMENT gives what three would: nothing but a colour, perhaps from a texture. */
+function isMatte(material: THREE.Material): boolean {
+  const m = material as THREE.MeshPhysicalMaterial;
+  return (
+    HAS_DFG_TABLE && m.type === 'MeshStandardMaterial' && m.roughness === 1 && m.metalness === 0 &&
+    !m.roughnessMap && !m.metalnessMap && !m.lightMap && !m.aoMap && !m.envMap
+  );
+}
+
 /** Degrees above the horizon that impostors are baked from. */
 const IMPOSTOR_ELEVATION = 20;
 
@@ -1865,6 +1915,7 @@ export class GltfManager {
     this.impostorMaterials.add(material);
     this.applyFading(material, this.instanceFading || this.uniformFading);
     material.side = THREE.DoubleSide; // the quad turns; never cull it
+    material.forceSinglePass = true; // one quad has nothing behind it: no second draw for its back while fading
     material.customProgramCacheKey = () => `mtk-impostor-${this.opacityKey}`;
 
     return {
@@ -1922,6 +1973,7 @@ export class GltfManager {
       // without them every back face of the model shows through.
       material.depthWrite = true;
     }
+    const matte = isMatte(material);
     const previous = material.onBeforeCompile;
     material.onBeforeCompile = (shader, renderer) => {
       previous?.call(material, shader, renderer);
@@ -1936,8 +1988,9 @@ export class GltfManager {
         .replace('#include <color_pars_fragment>', PARS_FRAGMENT)
         .replace('#include <color_fragment>', BODY_FRAGMENT)
         .replace('#include <alphatest_fragment>', ALPHATEST_FRAGMENT);
+      if (matte) shader.fragmentShader = shader.fragmentShader.replace(THREE_LIGHT_FRAGMENT, MATTE_LIGHT_FRAGMENT);
     };
-    material.customProgramCacheKey = () => `mtk-gltf-${this.opacityKey}`;
+    material.customProgramCacheKey = () => `mtk-gltf-${matte ? 'matte-' : ''}${this.opacityKey}`;
     material.needsUpdate = true;
   }
 
